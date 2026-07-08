@@ -1,0 +1,118 @@
+# tabicl-spark
+
+[TabICL](https://github.com/soda-inria/tabicl) — the tabular in-context-learning
+foundation model (ICML 2025/2026) — as a Spark ML estimator for **PySpark on
+Databricks**. DataFrames in, DataFrames out. Works on **serverless** and classic
+clusters.
+
+TabICL is an in-context learner: there is no gradient training. `fit` collects
+your (bounded-size) training set to the driver — the training data *is* the
+model context — and `transform` scores test partitions **in parallel on the
+executors**, each running the unmodified `tabicl` package. Predictions are
+exactly what you would get from `tabicl.TabICLClassifier` locally.
+
+## Installation
+
+```
+pip install tabicl-spark
+```
+
+On Databricks, add `tabicl-spark` (plus its automatic dependencies `tabicl`,
+`torch`) to:
+
+- **Serverless**: the notebook's *Environment* side panel, or
+- **Classic clusters**: cluster libraries (PyPI), or `%pip install tabicl-spark`
+  in the notebook.
+
+## Usage
+
+```python
+from tabicl_spark import TabICLClassifier
+
+clf = TabICLClassifier(
+    labelCol="churned",
+    # featuresCols=[...],      # default: every column except the label
+    # any tabicl.TabICLClassifier kwarg passes through:
+    n_estimators=8,
+    # device="cuda",           # on GPU clusters
+)
+
+model = clf.fit(train_df)      # collects <= maxTrainRows rows to the driver
+scored = model.transform(test_df)   # distributed inference
+scored.select("churned", "prediction", "probability").show()
+
+model.classes_                 # class order of the probability array
+```
+
+- Feature columns may be **numeric, string, boolean, or decimal** — strings are
+  ordinal-encoded by tabicl itself, nulls/NaNs are handled natively. Datetime
+  columns are ignored (convert them to numeric features first).
+- The label column can be any type, including strings; `prediction` comes back
+  in the label's type. `probability` is `array<double>` ordered like
+  `model.classes_`.
+- The first `fit` downloads the ~110 MB checkpoint from Hugging Face; pass
+  `model_path="/Volumes/.../tabicl-classifier-v2-20260212.ckpt"` to load from
+  Unity Catalog storage instead.
+
+### Save / load
+
+```python
+model.write().save("/Volumes/ml/models/churn_tabicl")
+
+from tabicl_spark import TabICLClassificationModel
+model = TabICLClassificationModel.load("/Volumes/ml/models/churn_tabicl")
+```
+
+Persistence uses only DataFrame reads/writes, so it works on serverless and
+with any storage Spark can reach.
+
+## How it works
+
+| Step | Where | What happens |
+|---|---|---|
+| `fit` | driver | select features + label, collect up to `maxTrainRows` rows, fit `tabicl.TabICLClassifier` (label encoding, preprocessing, ensemble configs; checkpoint load) |
+| serialize | driver | fitted estimator pickled; with `embedModelWeights=True` (default) the checkpoint weights are embedded, so executors need no internet/checkpoint access |
+| distribute | — | Spark Connect / serverless: session artifact (uploaded once per session); classic: `SparkContext.broadcast`; fallback: task closure |
+| `transform` | executors | `mapInPandas` — each Arrow batch is scored with `predict_proba` against the full training context; results append `prediction` + `probability` columns |
+
+Executors cache the deserialized model per Python worker, so the load cost is
+paid once per worker, not per batch.
+
+## Sizing and performance
+
+- **Training set**: TabICL is benchmarked from ~300 to ~100K training rows and
+  up to ~2K features; `maxTrainRows` (default 100 000) guards the driver
+  collect. Sample your DataFrame down if it is larger.
+- **Every executor scores against the full training context.** Larger test
+  batches amortize that cost: consider
+  `spark.conf.set("spark.sql.execution.arrow.maxRecordsPerBatch", 20000)`
+  (default 10 000) if your rows are narrow.
+- **CPU vs GPU**: serverless compute is CPU — fine for small/medium contexts
+  (thousands of rows). For big contexts, use a classic GPU cluster and pass
+  `device="cuda"`; set `spark.task.resource.gpu.amount` so tasks don't contend.
+- `n_estimators` (default 8) trades accuracy for speed linearly; 2–4 is often
+  close in accuracy and much faster on CPU.
+- Set `n_jobs` (a tabicl kwarg) to your `spark.task.cpus` to avoid thread
+  oversubscription when several tasks share an executor.
+
+## Limitations
+
+- Classification only for now (`tabicl.TabICLRegressor` support would follow
+  the same pattern).
+- `fit` must hold the training set and the fitted context in driver memory
+  (roughly: rows x features x 8 bytes, plus the 110 MB checkpoint).
+- The unfitted `TabICLClassifier` estimator's own `save()` uses Spark's
+  DefaultParams writer, which requires a classic cluster; the **fitted model's**
+  save/load works everywhere. (Estimators are cheap to re-create in code.)
+
+## Development
+
+```
+pip install -e ".[dev]"
+export TABICL_CKPT=/path/to/tabicl-classifier-v2-20260212.ckpt  # optional, avoids HF download
+pytest
+```
+
+`tests/test_connect.py` runs the suite over Spark Connect
+(`SparkSession.builder.remote("local[2]")`) to exercise the same code path as
+Databricks serverless.
