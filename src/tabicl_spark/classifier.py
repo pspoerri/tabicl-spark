@@ -53,12 +53,21 @@ from pyspark.sql.types import (
 
 __all__ = ["TabICLClassifier", "TabICLClassificationModel"]
 
-# Fitted estimators deserialized on executors, keyed by model instance id.
-# Python workers are reused across tasks (spark.python.worker.reuse=true by
-# default), so each executor pays the unpickle + checkpoint-load cost once.
-_WORKER_ESTIMATOR_CACHE: Dict[str, Any] = {}
-
 _PICKLE_CHUNK_BYTES = 16 * 1024 * 1024
+
+
+def _worker_cache() -> Dict[str, Any]:
+    """Executor-side cache of deserialized estimators, keyed by model id.
+
+    Python workers are reused across tasks (spark.python.worker.reuse=true by
+    default), so each executor pays the unpickle + checkpoint-load cost once.
+    The cache is anchored on ``builtins`` so it survives re-deserialization of
+    the task function (module globals are recreated per task when this module
+    is shipped by value into the closure, see ``_register_zero_install_pickling``).
+    """
+    import builtins
+
+    return builtins.__dict__.setdefault("__tabicl_spark_worker_cache__", {})
 
 
 def _artifact_file_name(context_id: str) -> str:
@@ -453,7 +462,8 @@ class TabICLClassificationModel(Model, _TabICLParams, MLReadable, MLWritable):
         kind, ref = payload
 
         def predict_partition(iterator):
-            estimator = _WORKER_ESTIMATOR_CACHE.get(context_id)
+            cache = _worker_cache()
+            estimator = cache.get(context_id)
             if estimator is None:
                 try:
                     import tabicl  # noqa: F401
@@ -470,8 +480,8 @@ class TabICLClassificationModel(Model, _TabICLParams, MLReadable, MLWritable):
                 else:
                     blob = ref
                 estimator = pickle.loads(blob)
-                _WORKER_ESTIMATOR_CACHE.clear()  # previous models are stale
-                _WORKER_ESTIMATOR_CACHE[context_id] = estimator
+                cache.clear()  # previous models are stale
+                cache[context_id] = estimator
             classes = np.asarray(estimator.classes_)
 
             for pdf in iterator:
@@ -542,6 +552,32 @@ class _TabICLModelWriter(MLWriter):
 
     def save(self, path: str) -> None:  # bypass MLWriter.save's JVM plumbing
         self.saveImpl(path)
+
+
+def _register_zero_install_pickling() -> None:
+    """Ship this module by value inside Spark task closures.
+
+    By default cloudpickle serializes functions from installed modules by
+    reference, which would require ``tabicl_spark`` to be pip-installed on
+    every executor. Registering the module for by-value pickling lets the
+    package be used straight from a repo clone / Databricks Git folder with
+    only a driver-side ``sys.path`` entry — executors receive the code inside
+    the task itself. (The ``tabicl`` package itself must still be installed on
+    the cluster; it contains torch and cannot travel in a pickle.)
+    """
+    import importlib
+    import sys
+
+    mod = sys.modules[__name__]
+    for cloudpickle_module in ("pyspark.cloudpickle", "cloudpickle"):
+        try:
+            cp = importlib.import_module(cloudpickle_module)
+            cp.register_pickle_by_value(mod)
+        except Exception:
+            continue
+
+
+_register_zero_install_pickling()
 
 
 class _TabICLModelReader(MLReader):

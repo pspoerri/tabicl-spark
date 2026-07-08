@@ -24,6 +24,41 @@ On Databricks, add `tabicl-spark` (plus its automatic dependencies `tabicl`,
 - **Classic clusters**: cluster libraries (PyPI), or `%pip install tabicl-spark`
   in the notebook.
 
+### Using straight from the repo (no wheel, no pip install of tabicl-spark)
+
+You can run `tabicl_spark` directly from a clone of this repository — e.g. a
+[Databricks Git folder](https://docs.databricks.com/aws/en/repos/) — without
+building or installing anything:
+
+1. **Clone the repo into your workspace**: *Workspace → Create → Git folder*
+   and point it at this repository (or copy the `src/tabicl_spark/` directory
+   into your workspace as workspace files).
+
+2. **Install the `tabicl` dependency on the compute.** This one cannot be
+   avoided — it pulls in torch, which has native libraries and must exist on
+   every node:
+   - serverless: add `tabicl` in the notebook's *Environment* side panel,
+   - classic: cluster library (PyPI: `tabicl`) or `%pip install tabicl`.
+
+3. **Point the driver at the repo's `src/` directory and import:**
+
+   ```python
+   import sys
+   sys.path.append("/Workspace/Users/you@example.com/tabicl-scala/src")
+
+   from tabicl_spark import TabICLClassifier
+   ```
+
+That is all — the executors do **not** need `tabicl_spark` on their
+`sys.path`. On import, the package registers itself with cloudpickle for
+*by-value* serialization, so its code travels inside the Spark task closures
+(and the fitted model travels as a session artifact / broadcast). This works
+on serverless and classic clusters alike; it is verified by the zero-install
+test in CI (`tests/test_zero_install.py`).
+
+Use this mode for development and iteration; prefer the wheel for production
+jobs (versioned, reviewable dependency instead of a mutable workspace path).
+
 ## Usage
 
 ```python
