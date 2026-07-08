@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tabicl-spark"
-version = "0.1.0"
+version = "0.2.0"
 description = "TabICL tabular foundation model as a Spark ML estimator for PySpark / Databricks (serverless-compatible)"
 readme = "README.md"
 requires-python = ">=3.10"

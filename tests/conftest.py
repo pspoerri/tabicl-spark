@@ -3,19 +3,33 @@ import sys
 
 import pytest
 
+
+def pytest_collection_modifyitems(items):
+    """Run the Spark Connect module last: its fixture must stop the classic
+    session (pyspark refuses to start a remote session while a classic one is
+    active), which would kill the session for any test scheduled after it."""
+    items.sort(key=lambda item: item.fspath.basename == "test_connect.py")
+
 # Keep TabICL fast in tests: tiny ensemble, CPU.
 FAST_TABICL_PARAMS = dict(n_estimators=2, device="cpu", random_state=42)
 
 
-def _checkpoint_path() -> str | None:
-    """Local checkpoint path so tests don't hit the network (set TABICL_CKPT)."""
-    return os.environ.get("TABICL_CKPT")
+@pytest.fixture(scope="session")
+def tabicl_params():
+    """Classifier kwargs; TABICL_CKPT avoids the HF download."""
+    params = dict(FAST_TABICL_PARAMS)
+    ckpt = os.environ.get("TABICL_CKPT")
+    if ckpt:
+        params["model_path"] = ckpt
+        params["allow_auto_download"] = False
+    return params
 
 
 @pytest.fixture(scope="session")
-def tabicl_params():
+def tabicl_reg_params():
+    """Regressor kwargs; TABICL_REG_CKPT avoids the HF download."""
     params = dict(FAST_TABICL_PARAMS)
-    ckpt = _checkpoint_path()
+    ckpt = os.environ.get("TABICL_REG_CKPT")
     if ckpt:
         params["model_path"] = ckpt
         params["allow_auto_download"] = False

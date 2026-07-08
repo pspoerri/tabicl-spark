@@ -1,9 +1,9 @@
 # tabicl-spark
 
 [TabICL](https://github.com/soda-inria/tabicl) — the tabular in-context-learning
-foundation model (ICML 2025/2026) — as a Spark ML estimator for **PySpark on
-Databricks**. DataFrames in, DataFrames out. Works on **serverless** and classic
-clusters.
+foundation model (ICML 2025/2026) — as Spark ML estimators for **PySpark on
+Databricks**: `TabICLClassifier` and `TabICLRegressor`. DataFrames in,
+DataFrames out. Works on **serverless** and classic clusters.
 
 TabICL is an in-context learner: there is no gradient training. `fit` collects
 your (bounded-size) training set to the driver — the training data *is* the
@@ -89,6 +89,31 @@ model.classes_                 # class order of the probability array
   `model_path="/Volumes/.../tabicl-classifier-v2-20260212.ckpt"` to load from
   Unity Catalog storage instead.
 
+### Regression
+
+```python
+from tabicl_spark import TabICLRegressor
+
+reg = TabICLRegressor(
+    labelCol="price",
+    quantiles=[0.1, 0.5, 0.9],   # optional: prediction intervals
+    # outputType="median",       # point prediction: "mean" (default) or "median"
+    # any tabicl.TabICLRegressor kwarg passes through (n_estimators, device, ...)
+)
+
+model = reg.fit(train_df)
+scored = model.transform(test_df)
+scored.select("price", "prediction", "quantiles").show()
+```
+
+- The label column must be numeric; `prediction` is `double`.
+- TabICL regression predicts a full conditional distribution, so quantiles are
+  essentially free: with `quantiles=[...]` the model adds a `quantiles`
+  column (`array<double>`, ordered like the requested levels) in the same
+  inference pass — handy for prediction intervals.
+- The regressor uses its own checkpoint
+  (`tabicl-regressor-v2-20260212.ckpt`, downloaded on first `fit`).
+
 ### Save / load
 
 ```python
@@ -132,8 +157,6 @@ paid once per worker, not per batch.
 
 ## Limitations
 
-- Classification only for now (`tabicl.TabICLRegressor` support would follow
-  the same pattern).
 - `fit` must hold the training set and the fitted context in driver memory
   (roughly: rows x features x 8 bytes, plus the 110 MB checkpoint).
 - The unfitted `TabICLClassifier` estimator's own `save()` uses Spark's
