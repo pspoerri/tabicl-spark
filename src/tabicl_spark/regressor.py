@@ -20,13 +20,11 @@ from pyspark.ml import Estimator
 from pyspark.ml.param import Param, Params, TypeConverters
 from pyspark.ml.util import DefaultParamsReadable, DefaultParamsWritable
 from pyspark.sql import DataFrame
-from pyspark.sql.types import ArrayType, DoubleType, StructField, StructType
+from pyspark.sql.types import ArrayType, DoubleType, StructField
 
 from tabicl_spark.base import (
     TabICLBaseModel,
     TabICLSharedParams,
-    _load_worker_estimator,
-    _normalize_pandas,
     collect_training_pandas,
     register_module_by_value,
     serialize_fitted,
@@ -174,48 +172,26 @@ class TabICLRegressionModel(TabICLBaseModel, _TabICLRegressorParams):
     like the requested levels).
     """
 
-    def _transform(self, dataset: DataFrame) -> DataFrame:
+    def _scoring(self):
         pred_col = self.getPredictionCol()
         output_type = self.getOutputType()
         alphas = list(self.getQuantiles())
         quant_col = self.getQuantilesCol() if alphas else None
 
-        out_cols = [pred_col] + ([quant_col] if quant_col else [])
-        dataset = self._validate_transform_input(dataset, out_cols)
+        def score(estimator, features):
+            if not quant_col:
+                point = estimator.predict(features, output_type=output_type)
+                return {pred_col: point.astype("float64")}
+            out = estimator.predict(features, output_type=[output_type, "quantiles"], alphas=alphas)
+            return {
+                pred_col: out[output_type].astype("float64"),
+                quant_col: [row.tolist() for row in out["quantiles"].astype("float64")],
+            }
 
-        feature_cols = self._feature_cols
-        new_fields = [StructField(pred_col, DoubleType(), nullable=True)]
+        fields = [StructField(pred_col, DoubleType(), nullable=True)]
         if quant_col:
-            new_fields.append(StructField(quant_col, ArrayType(DoubleType()), nullable=True))
-        out_schema = StructType(dataset.schema.fields + new_fields)
-
-        kind, ref = self._get_payload(dataset)
-        context_id = self._context_id
-
-        def predict_partition(iterator):
-            estimator = _load_worker_estimator(context_id, kind, ref)
-
-            for pdf in iterator:
-                res = pdf.copy()
-                if len(pdf) == 0:
-                    res[pred_col] = []
-                    if quant_col:
-                        res[quant_col] = []
-                    yield res
-                    continue
-                features = _normalize_pandas(pdf[feature_cols], feature_cols)
-                if quant_col:
-                    out = estimator.predict(
-                        features, output_type=[output_type, "quantiles"], alphas=alphas
-                    )
-                    point, quants = out[output_type], out["quantiles"]
-                    res[quant_col] = [row.tolist() for row in quants.astype("float64")]
-                else:
-                    point = estimator.predict(features, output_type=output_type)
-                res[pred_col] = point.astype("float64")
-                yield res
-
-        return dataset.mapInPandas(predict_partition, schema=out_schema)
+            fields.append(StructField(quant_col, ArrayType(DoubleType()), nullable=True))
+        return score, fields
 
 
 register_module_by_value(sys.modules[__name__])

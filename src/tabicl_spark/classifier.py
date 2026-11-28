@@ -36,15 +36,12 @@ from pyspark.sql.types import (
     ArrayType,
     DoubleType,
     StructField,
-    StructType,
     _parse_datatype_json_string,
 )
 
 from tabicl_spark.base import (
     TabICLBaseModel,
     TabICLSharedParams,
-    _load_worker_estimator,
-    _normalize_pandas,
     collect_training_pandas,
     register_module_by_value,
     serialize_fitted,
@@ -187,47 +184,23 @@ class TabICLClassificationModel(TabICLBaseModel, _TabICLClassifierParams):
         self._classes = list(extra["classes"])
         self._label_type_json = extra["labelTypeJson"]
 
-    def _transform(self, dataset: DataFrame) -> DataFrame:
+    def _scoring(self):
         pred_col = self.getPredictionCol()
         proba_col = self.getProbabilityCol()
-        dataset = self._validate_transform_input(dataset, [pred_col, proba_col])
-
-        feature_cols = self._feature_cols
         label_type = _parse_datatype_json_string(self._label_type_json)
         pred_np_dtype = _spark_type_to_numpy(label_type)
 
-        out_schema = StructType(
-            dataset.schema.fields
-            + [
-                StructField(pred_col, label_type, nullable=True),
-                StructField(proba_col, ArrayType(DoubleType()), nullable=True),
-            ]
-        )
+        def score(estimator, features):
+            proba = estimator.predict_proba(features)
+            pred = np.asarray(estimator.classes_)[np.argmax(proba, axis=1)]
+            if pred_np_dtype is not None:
+                pred = pred.astype(pred_np_dtype)
+            return {pred_col: pred, proba_col: [row.tolist() for row in proba.astype("float64")]}
 
-        kind, ref = self._get_payload(dataset)
-        context_id = self._context_id
-
-        def predict_partition(iterator):
-            estimator = _load_worker_estimator(context_id, kind, ref)
-            classes = np.asarray(estimator.classes_)
-
-            for pdf in iterator:
-                res = pdf.copy()
-                if len(pdf) == 0:
-                    res[pred_col] = []
-                    res[proba_col] = []
-                    yield res
-                    continue
-                features = _normalize_pandas(pdf[feature_cols], feature_cols)
-                proba = estimator.predict_proba(features)
-                pred = classes[np.argmax(proba, axis=1)]
-                if pred_np_dtype is not None:
-                    pred = pred.astype(pred_np_dtype)
-                res[pred_col] = pred
-                res[proba_col] = [row.tolist() for row in proba.astype("float64")]
-                yield res
-
-        return dataset.mapInPandas(predict_partition, schema=out_schema)
+        return score, [
+            StructField(pred_col, label_type, nullable=True),
+            StructField(proba_col, ArrayType(DoubleType()), nullable=True),
+        ]
 
 
 register_module_by_value(sys.modules[__name__])

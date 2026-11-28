@@ -7,8 +7,10 @@ model distribution via session artifacts with broadcast/closure fallbacks.
 
 from __future__ import annotations
 
+import itertools
 import json
 import pickle
+import re
 import uuid
 import warnings
 from typing import Any, Dict, List, Optional
@@ -20,7 +22,7 @@ from pyspark.ml.param import Param, Params, TypeConverters
 from pyspark.ml.util import MLReadable, MLReader, MLWritable, MLWriter
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
-from pyspark.sql.types import DecimalType
+from pyspark.sql.types import BooleanType, DecimalType, NumericType, StringType, StructType
 
 _PICKLE_CHUNK_BYTES = 16 * 1024 * 1024
 
@@ -103,6 +105,8 @@ def _normalize_pandas(pdf, columns: List[str]):
       OrdinalEncoder recognizes NaN as missing, but not None).
     - numpy bool and nullable extension dtypes: cast to float64 so they are
       treated as numeric with NaN for missing values.
+    - booleans with nulls arrive from Arrow as object: cast to float64 too,
+      so a boolean feature is numeric whether or not a batch holds a null.
     """
     import pandas as pd
 
@@ -112,6 +116,8 @@ def _normalize_pandas(pdf, columns: List[str]):
         if pd.api.types.is_bool_dtype(col):
             pdf[c] = col.astype("float64")
         elif pd.api.types.is_extension_array_dtype(col) and pd.api.types.is_numeric_dtype(col):
+            pdf[c] = col.astype("float64")
+        elif col.dtype == object and pd.api.types.infer_dtype(col, skipna=True) == "boolean":
             pdf[c] = col.astype("float64")
         elif col.dtype == object or pd.api.types.is_string_dtype(col):
             pdf[c] = col.where(col.notna(), np.nan)
@@ -125,6 +131,53 @@ def _cast_decimals(dataset: DataFrame, columns: List[str]) -> DataFrame:
         if isinstance(fields.get(c), DecimalType):
             dataset = dataset.withColumn(c, F.col(c).cast("double"))
     return dataset
+
+
+def _score_pandas(score, estimator, pdf, feature_cols: List[str], out_cols: List[str]):
+    """Score one pandas batch; returns a frame with only the output columns.
+
+    Shared by all three scoring paths (mapInPandas, driver, MLflow pyfunc), so
+    it must stay free of pyspark references: it is pickled by value into the
+    serving container, which has no pyspark.
+    """
+    import pandas as pd
+
+    if len(pdf) == 0:
+        return pd.DataFrame({c: [] for c in out_cols})
+    return pd.DataFrame(
+        score(estimator, _normalize_pandas(pdf[feature_cols], feature_cols)), index=pdf.index
+    )
+
+
+def _serving_kinds(schema: StructType, feature_cols: List[str]) -> Dict[str, str]:
+    """Wire type per feature for model serving: everything numeric travels as double."""
+    fields = {f.name: f.dataType for f in schema.fields}
+    kinds = {}
+    for c in feature_cols:
+        t = fields[c]
+        if isinstance(t, (NumericType, BooleanType)):
+            kinds[c] = "double"
+        elif isinstance(t, StringType):
+            kinds[c] = "string"
+        else:
+            raise ValueError(
+                f"Feature column '{c}' has type {t.simpleString()}; model serving "
+                f"supports numeric, boolean and string features only"
+            )
+    return kinds
+
+
+def _mlflow_type(spark_type):
+    from mlflow.types import DataType
+    from mlflow.types.schema import Array
+
+    name = spark_type.simpleString()
+    if name == "array<double>":
+        return Array(DataType.double)
+    return {
+        "string": DataType.string, "double": DataType.double, "float": DataType.float,
+        "boolean": DataType.boolean, "int": DataType.integer,
+    }.get(name, DataType.long)  # bigint/smallint/tinyint labels
 
 
 def _active_session() -> SparkSession:
@@ -337,6 +390,195 @@ class TabICLBaseModel(Model, TabICLSharedParams, MLReadable, MLWritable):
             if c in dataset.columns:
                 raise ValueError(f"Output column '{c}' already exists in the DataFrame")
         return _cast_decimals(dataset, self._feature_cols)
+
+    # ---- scoring -----------------------------------------------------------
+
+    def _scoring(self):
+        """Return ``(score, fields)``.
+
+        ``score(estimator, features_pdf)`` maps a normalized pandas feature
+        frame to ``{output column: values}``; ``fields`` are the matching
+        Spark ``StructField``s. ``score`` must not reference ``self`` (it is
+        pickled into task closures and MLflow models; ``self`` holds the
+        ~110 MB estimator blob) nor pyspark (absent in serving containers).
+        """
+        raise NotImplementedError
+
+    def _transform(self, dataset: DataFrame) -> DataFrame:
+        score, fields = self._scoring()
+        out_cols = [f.name for f in fields]
+        dataset = self._validate_transform_input(dataset, out_cols)
+        feature_cols = self._feature_cols
+        kind, ref = self._get_payload(dataset)
+        context_id = self._context_id
+
+        def predict_partition(iterator):
+            estimator = _load_worker_estimator(context_id, kind, ref)
+            for pdf in iterator:
+                out = _score_pandas(score, estimator, pdf, feature_cols, out_cols)
+                yield pdf.assign(**{c: out[c] for c in out_cols})
+
+        return dataset.mapInPandas(
+            predict_partition, schema=StructType(dataset.schema.fields + fields)
+        )
+
+    def transformToTable(
+        self, dataset: DataFrame, table: str, mode: str = "append", batchRows: int = 10_000
+    ) -> DataFrame:
+        """Score ``dataset`` in the driver process and write the result to ``table``.
+
+        No Python UDF is involved, so the Databricks serverless 1 GiB UDF
+        sandbox does not apply; memory is bounded by the notebook/driver
+        process instead. Unlike ``transform`` this is eager and single-node:
+        rows are streamed to the driver ``batchRows`` at a time, scored, and
+        appended to ``table`` (``mode`` applies to the first write). Returns
+        ``spark.table(table)``.
+        """
+        import pandas as pd
+
+        score, fields = self._scoring()
+        out_cols = [f.name for f in fields]
+        dataset = self._validate_transform_input(dataset, out_cols)
+        out_schema = StructType(dataset.schema.fields + fields)
+        feature_cols = self._feature_cols
+        # Rows -> pandas loses the Arrow dtypes (an all-null numeric chunk
+        # would become object), so pin them from the Spark schema.
+        types = {f.name: f.dataType for f in dataset.schema.fields}
+        dtypes = {
+            c: "float64" if isinstance(types[c], (NumericType, BooleanType)) else "object"
+            for c in feature_cols
+        }
+        spark = dataset.sparkSession
+        estimator = self.estimator()
+
+        # ponytail: not atomic — a failure mid-way leaves the chunks written so
+        # far in the table. Write to a staging table and swap if that matters.
+        rows = dataset.toLocalIterator()
+        first = True
+        while True:
+            chunk = list(itertools.islice(rows, batchRows))
+            if not chunk and not first:
+                break
+            # Only the features go through pandas; pass-through columns stay
+            # as the original Rows so timestamps/nested types are untouched.
+            feats = pd.DataFrame(
+                {c: pd.Series([r[c] for r in chunk], dtype=dtypes[c]) for c in feature_cols}
+            )
+            out = _score_pandas(score, estimator, feats, feature_cols, out_cols)
+            scored = zip(chunk, zip(*[out[c].tolist() for c in out_cols]))
+            data = [tuple(r) + tuple(o) for r, o in scored]
+            spark.createDataFrame(data, out_schema).write.mode(
+                mode if first else "append"
+            ).saveAsTable(table)
+            first = False
+            if len(chunk) < batchRows:
+                break
+        return spark.table(table)
+
+    # ---- model serving -----------------------------------------------------
+
+    def _pyfunc_kwargs(self, dataset: DataFrame) -> Dict[str, Any]:
+        """Arguments for ``mlflow.pyfunc.log_model`` / ``save_model``."""
+        import os
+        import tempfile
+        from importlib.metadata import version
+
+        import mlflow
+        from mlflow.models import ModelSignature
+        from mlflow.types import ColSpec, Schema
+
+        if not self.getEmbedModelWeights():
+            raise ValueError(
+                "Model serving needs a self-contained model: fit with "
+                "embedModelWeights=True (the serving container cannot reach the checkpoint)."
+            )
+        score, fields = self._scoring()
+        feature_cols = list(self._feature_cols)
+        out_cols = [f.name for f in fields]
+        kinds = _serving_kinds(dataset.schema, feature_cols)
+
+        # Defined locally so cloudpickle ships it by value: the serving
+        # container has neither tabicl_spark nor pyspark installed.
+        class TabICLPyfunc(mlflow.pyfunc.PythonModel):
+            def load_context(self, context):
+                with open(context.artifacts["estimator"], "rb") as f:
+                    self._estimator = pickle.load(f)
+
+            def predict(self, context, model_input, params=None):
+                return _score_pandas(score, self._estimator, model_input, feature_cols, out_cols)
+
+        path = os.path.join(tempfile.mkdtemp(prefix="tabicl_spark_"), "estimator.pkl")
+        with open(path, "wb") as f:
+            f.write(self._estimator_blob)
+
+        return dict(
+            python_model=TabICLPyfunc(),
+            artifacts={"estimator": path},
+            signature=ModelSignature(
+                # required=False: nulls are valid inputs (tabicl handles missing values)
+                inputs=Schema([ColSpec(kinds[c], c, required=False) for c in feature_cols]),
+                outputs=Schema([ColSpec(_mlflow_type(f.dataType), f.name) for f in fields]),
+            ),
+            # the estimator is a pickle: pin what it was pickled with
+            pip_requirements=[
+                f"{pkg}=={version(pkg)}"
+                for pkg in ("tabicl", "torch", "scikit-learn", "numpy", "pandas")
+            ],
+        )
+
+    def logToMlflow(self, dataset: DataFrame, **log_model_kwargs: Any):
+        """Log the model as an MLflow pyfunc for Databricks Model Serving.
+
+        ``dataset`` is any DataFrame with the feature columns; only its schema
+        is read (for the model signature). Extra keyword arguments go to
+        ``mlflow.pyfunc.log_model``, e.g. ``name="tabicl"`` and
+        ``registered_model_name="catalog.schema.model"``. Serve the registered
+        model on an endpoint and score with ``transformWithEndpoint``.
+        """
+        import mlflow
+
+        if not self.getTabiclParams().get("kv_cache"):
+            warnings.warn(
+                "tabicl_spark: this model was fit without kv_cache=True, so every "
+                "serving request re-encodes the full training context (seconds per "
+                "request on large contexts). Fit with kv_cache=True for serving."
+            )
+        return mlflow.pyfunc.log_model(**self._pyfunc_kwargs(dataset), **log_model_kwargs)
+
+    def transformWithEndpoint(self, dataset: DataFrame, endpoint: str) -> DataFrame:
+        """Score ``dataset`` against a Model Serving endpoint via ``ai_query``.
+
+        No Python UDF: Spark calls the endpoint (serving a model logged with
+        ``logToMlflow``) in parallel from the executors. Lazy, like
+        ``transform``, and appends the same output columns. Databricks only.
+        """
+        if not re.fullmatch(r"[\w.\-]+", endpoint):
+            raise ValueError(f"Invalid serving endpoint name '{endpoint}'")
+        _, fields = self._scoring()
+        out_cols = [f.name for f in fields]
+        response = "__tabicl_response__"
+        dataset = self._validate_transform_input(dataset, out_cols + [response])
+
+        def ident(name: str) -> str:
+            return "`" + name.replace("`", "``") + "`"
+
+        def literal(name: str) -> str:
+            return "'" + name.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+        kinds = _serving_kinds(dataset.schema, self._feature_cols)
+        request = ", ".join(
+            f"{literal(c)}, " + (f"CAST({ident(c)} AS DOUBLE)" if kind == "double" else ident(c))
+            for c, kind in kinds.items()
+        )
+        return_type = ", ".join(f"{ident(f.name)}: {f.dataType.simpleString()}" for f in fields)
+        query = (
+            f"ai_query('{endpoint}', named_struct({request}), "
+            f"returnType => {literal(f'STRUCT<{return_type}>')})"
+        )
+        return dataset.withColumn(response, F.expr(query)).select(
+            *[F.col(ident(c)) for c in dataset.columns],
+            *[F.col(response)[f.name].alias(f.name) for f in fields],
+        )
 
     # ---- persistence -------------------------------------------------------
 
