@@ -3,6 +3,11 @@ import sys
 
 import pytest
 
+# Spark runs Python workers with OMP_NUM_THREADS=1; match it on the driver so
+# the "matches local tabicl exactly" tests don't trip over float32 noise from
+# a different torch thread count (~4e-6). Must be set before torch is imported.
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+
 
 def pytest_collection_modifyitems(items):
     """Run the Spark Connect module last: its fixture must stop the classic

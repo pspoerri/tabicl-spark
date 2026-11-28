@@ -3,7 +3,12 @@
 [TabICL](https://github.com/soda-inria/tabicl) — the tabular in-context-learning
 foundation model (ICML 2025/2026) — as Spark ML estimators for **PySpark on
 Databricks**: `TabICLClassifier` and `TabICLRegressor`. DataFrames in,
-DataFrames out. Works on **serverless** and classic clusters.
+DataFrames out. Targets **Spark 4.1** (Databricks Runtime 18 / serverless
+environment version 5, Spark Connect) and classic clusters.
+
+This project uses **TabICLv2**: it requires `tabicl>=2.1`, whose default
+checkpoints are `tabicl-classifier-v2-20260212.ckpt` and
+`tabicl-regressor-v2-20260212.ckpt`.
 
 TabICL is an in-context learner: there is no gradient training. `fit` collects
 your (bounded-size) training set to the driver — the training data *is* the
@@ -44,7 +49,7 @@ building or installing anything:
 
    ```python
    import sys
-   sys.path.append("/Workspace/Users/you@example.com/tabicl-scala/src")
+   sys.path.append("/Workspace/Users/you@example.com/tabicl-spark/src")
 
    from tabicl_spark import TabICLClassifier
    ```
@@ -144,12 +149,40 @@ paid once per worker, not per batch.
   up to ~2K features; `maxTrainRows` (default 100 000) guards the driver
   collect. Sample your DataFrame down if it is larger.
 - **Every executor scores against the full training context.** Larger test
-  batches amortize that cost: consider
+  batches amortize that cost but need more memory per worker (see the table
+  below). On classic clusters with enough executor memory, consider
   `spark.conf.set("spark.sql.execution.arrow.maxRecordsPerBatch", 20000)`
-  (default 10 000) if your rows are narrow.
-- **CPU vs GPU**: serverless compute is CPU — fine for small/medium contexts
-  (thousands of rows). For big contexts, use a classic GPU cluster and pass
-  `device="cuda"`; set `spark.task.resource.gpu.amount` so tasks don't contend.
+  (default 10 000) if your rows are narrow. Serverless only allows a short
+  list of Spark properties; whether this one can be set there is unconfirmed.
+- **Serverless memory cap — read this first.** Databricks serverless runs
+  PySpark UDFs (which is how `transform` scores) in sandboxes limited to
+  **1 GiB**, not configurable. Each scoring worker holds torch, the model
+  weights and the training context. Peak RSS of one worker process, measured
+  locally (macOS arm64, CPU, 20 features, 1 000-row training context unless
+  noted; run-to-run noise is roughly ±150 MiB):
+
+  | State | Peak RSS |
+  |---|---|
+  | torch + tabicl imported | ~330 MiB |
+  | model loaded, nothing scored | ~750 MiB |
+  | 100-row batch, `n_estimators=1`, 200-row context | ~830 MiB |
+  | 100-row batch, `n_estimators=1` or `2` | ~0.9–1.05 GiB |
+  | 100-row batch, `n_estimators=8` | ~1.9 GiB |
+  | 100-row batch, `n_estimators=8`, `batch_size=1` | ~1.05 GiB |
+  | 10 000-row batch (Spark's default Arrow batch), `n_estimators=1` | ~2.7 GiB |
+  | 10 000-row batch, `n_estimators=8`, `batch_size=1` | ~3.3 GiB |
+
+  So the fixed cost alone uses about three quarters of the serverless budget,
+  and a default-sized Arrow batch exceeds it several times over: on
+  serverless, `UDF_PYSPARK_USER_CODE_ERROR.MEMORY_LIMIT_SERVERLESS` is likely
+  for anything but very small contexts and small scoring batches. `batch_size=1`
+  (a tabicl kwarg: ensemble members evaluated at once) helps with large
+  ensembles. `fit` runs in the notebook process and is not subject to this
+  cap. None of this has been verified on Databricks itself yet; for real
+  workloads use a classic cluster.
+- **CPU vs GPU**: serverless compute is CPU. For big contexts, use a classic
+  GPU cluster and pass `device="cuda"`; set `spark.task.resource.gpu.amount`
+  so tasks don't contend.
 - `n_estimators` (default 8) trades accuracy for speed linearly; 2–4 is often
   close in accuracy and much faster on CPU.
 - Set `n_jobs` (a tabicl kwarg) to your `spark.task.cpus` to avoid thread
@@ -159,14 +192,20 @@ paid once per worker, not per batch.
 
 - `fit` must hold the training set and the fitted context in driver memory
   (roughly: rows x features x 8 bytes, plus the 110 MB checkpoint).
-- The unfitted `TabICLClassifier` estimator's own `save()` uses Spark's
-  DefaultParams writer, which requires a classic cluster; the **fitted model's**
-  save/load works everywhere. (Estimators are cheap to re-create in code.)
+- On Spark Connect / serverless, the unfitted estimator's
+  `write().overwrite().save(path)` fails (Spark's overwrite handling needs the
+  JVM); plain `save(path)` to a new path works, as does the **fitted model's**
+  save/load, which always overwrites.
+- Spark workers run torch single-threaded (Spark sets `OMP_NUM_THREADS=1`),
+  so predictions can differ from a multi-threaded local run by float32 noise
+  (a few 1e-6).
 
 ## Development
 
 ```
-pip install -e ".[dev]"
+pip install -e ".[dev]"            # pyspark[connect] 4.1+
+export JAVA_HOME=...               # Spark 4.1 needs Java 17 or 21
+export PYSPARK_PYTHON=$(which python)   # workers must use the same Python as the driver
 export TABICL_CKPT=/path/to/tabicl-classifier-v2-20260212.ckpt  # optional, avoids HF download
 pytest
 ```

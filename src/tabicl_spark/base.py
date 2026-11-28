@@ -128,17 +128,7 @@ def _cast_decimals(dataset: DataFrame, columns: List[str]) -> DataFrame:
 
 
 def _active_session() -> SparkSession:
-    session = SparkSession.getActiveSession()
-    if session is None:
-        try:  # Spark Connect client (pyspark 3.5)
-            from pyspark.sql.connect.session import SparkSession as ConnectSession
-
-            session = ConnectSession.getActiveSession()
-        except Exception:
-            pass
-    if session is None:
-        raise RuntimeError("No active SparkSession found")
-    return session
+    return SparkSession.active()  # covers classic and Spark Connect sessions
 
 
 def register_module_by_value(module) -> None:

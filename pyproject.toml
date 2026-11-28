@@ -13,14 +13,14 @@ authors = [{ name = "Pascal Spoerri" }]
 dependencies = [
     "tabicl>=2.1",
     "numpy>=1.24",
-    "pandas>=1.5",
-    "pyarrow>=8.0",
+    "pandas>=2.2",
+    "pyarrow>=15.0",
 ]
 
 [project.optional-dependencies]
 # pyspark is intentionally not a hard dependency: Databricks provides it.
-spark = ["pyspark[connect]>=3.5"]
-dev = ["pyspark[connect]>=3.5", "pytest>=7"]
+spark = ["pyspark[connect]>=4.1"]
+dev = ["pyspark[connect]>=4.1", "pytest>=7"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tabicl_spark"]

@@ -36,7 +36,7 @@ def test_connect_fit_transform(connect_spark, train_test, tabicl_params):
 
     # On Connect the payload must go through session artifacts, not broadcast
     kind, _ = model._get_payload(connect_spark.createDataFrame(test))
-    assert kind in ("artifact", "inline")
+    assert kind == "artifact"
 
     scored = model.transform(connect_spark.createDataFrame(test.reset_index()))
     rows = scored.orderBy("index").collect()
@@ -59,3 +59,11 @@ def test_connect_save_load(connect_spark, train_test, tabicl_params, tmp_path):
     loaded = TabICLClassificationModel.load(path)
     assert loaded.classes_ == model.classes_
     loaded.transform(connect_spark.createDataFrame(test)).collect()
+
+
+def test_connect_estimator_save_load(connect_spark, tabicl_params, tmp_path):
+    path = str(tmp_path / "connect_estimator")
+    TabICLClassifier(labelCol="y", **tabicl_params).save(path)
+    loaded = TabICLClassifier.load(path)
+    assert loaded.getLabelCol() == "y"
+    assert loaded.getTabiclParams() == tabicl_params
