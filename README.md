@@ -85,7 +85,9 @@ model.classes_                 # class order of the probability array
 ```
 
 - Feature columns may be **numeric, string, boolean, or decimal** — strings are
-  ordinal-encoded by tabicl itself, nulls/NaNs are handled natively. Datetime
+  ordinal-encoded by tabicl itself, nulls/NaNs are handled natively; booleans
+  and decimals are scored as numbers (the columns themselves pass through
+  `transform` unchanged, except decimal features, which come back as double). Datetime
   columns are ignored (convert them to numeric features first).
 - The label column can be any type, including strings; `prediction` comes back
   in the label's type. `probability` is `array<double>` ordered like
@@ -119,6 +121,76 @@ scored.select("price", "prediction", "quantiles").show()
 - The regressor uses its own checkpoint
   (`tabicl-regressor-v2-20260212.ckpt`, downloaded on first `fit`).
 
+### Scoring without a Python UDF
+
+`transform` scores in a Python UDF (`mapInPandas`), which Databricks
+serverless caps at 1 GiB per sandbox (see *Sizing and performance*). Two
+alternatives avoid the UDF:
+
+**Driver-side scoring** — single-node, eager, writes to a table:
+
+```python
+scored = model.transformToTable(test_df, "catalog.schema.scored", mode="overwrite")
+```
+
+Rows are streamed to the driver `batchRows` (default 10 000) at a time, scored
+in the notebook process and appended to the table; the result is
+`spark.table(...)` with the same columns `transform` would produce. Memory is
+bounded by the notebook process, not the UDF sandbox, and a GPU notebook
+(`device="cuda"`) is used directly. The write is not atomic: a failure
+mid-way leaves the chunks already written.
+
+**Model Serving + `ai_query`** — distributed, lazy, needs an endpoint
+(`pip install tabicl-spark[serving]` outside Databricks for `mlflow`):
+
+```python
+import mlflow
+
+mlflow.set_registry_uri("databricks-uc")
+with mlflow.start_run():
+    model.logToMlflow(train_df, name="tabicl",
+                      registered_model_name="catalog.schema.churn_tabicl")
+
+from mlflow.deployments import get_deploy_client
+get_deploy_client("databricks").create_endpoint(
+    name="churn-tabicl",
+    config={"served_entities": [{
+        "entity_name": "catalog.schema.churn_tabicl", "entity_version": "1",
+        "workload_size": "Small", "scale_to_zero_enabled": True,
+    }]},
+)
+
+scored = model.transformWithEndpoint(test_df, "churn-tabicl")   # same columns as transform
+```
+
+`logToMlflow` reads only the schema of the DataFrame you pass (for the model
+signature). The logged model is self-contained: the serving container needs
+neither `tabicl-spark` nor `pyspark`, only the pinned `tabicl`/`torch`
+versions it installs itself. Things to know before relying on it:
+
+- **Fit with `kv_cache=True` for serving.** Without it every request
+  re-encodes the whole training context, and `ai_query` may send one row per
+  request. Measured locally (CPU, 20 features, `n_estimators=2`):
+
+  | Context rows | `kv_cache` | 1 row | 1 000 rows | Model size |
+  |---|---|---|---|---|
+  | 1 000 | off | 0.47 s | 0.79 s | 106 MiB |
+  | 1 000 | on | 0.01 s | 0.36 s | 217 MiB |
+  | 10 000 | off | 8.4 s | 9.6 s | 110 MiB |
+  | 10 000 | on | 0.03 s | 0.89 s | 1 065 MiB |
+
+  The cache costs roughly 50 MiB per 1 000 context rows per ensemble member,
+  so it suits small-to-medium contexts with few estimators; size the endpoint
+  accordingly. (`kv_cache=True` speeds up small batches on the other scoring
+  paths too, at the same memory price.)
+- Features must be numeric, boolean or string; numerics are sent as doubles.
+- **Not yet verified on Databricks.** The pyfunc is tested locally (loaded
+  and scored in a process without `pyspark`/`tabicl_spark`), and the
+  generated `ai_query` expression is checked to parse. Whether `ai_query`
+  accepts the multi-column `STRUCT<prediction, probability>` return type and
+  null feature values for a custom endpoint is not documented and has not
+  been run against a real endpoint.
+
 ### Save / load
 
 ```python
@@ -139,6 +211,8 @@ with any storage Spark can reach.
 | serialize | driver | fitted estimator pickled; with `embedModelWeights=True` (default) the checkpoint weights are embedded, so executors need no internet/checkpoint access |
 | distribute | — | Spark Connect / serverless: session artifact (uploaded once per session); classic: `SparkContext.broadcast`; fallback: task closure |
 | `transform` | executors | `mapInPandas` — each Arrow batch is scored with `predict_proba` against the full training context; results append `prediction` + `probability` columns |
+| `transformToTable` | driver | same scoring, in the notebook process, chunk by chunk into a table — no UDF |
+| `transformWithEndpoint` | serving endpoint | `ai_query` against the model logged with `logToMlflow` — no UDF |
 
 Executors cache the deserialized model per Python worker, so the load cost is
 paid once per worker, not per batch.
@@ -179,7 +253,8 @@ paid once per worker, not per batch.
   (a tabicl kwarg: ensemble members evaluated at once) helps with large
   ensembles. `fit` runs in the notebook process and is not subject to this
   cap. None of this has been verified on Databricks itself yet; for real
-  workloads use a classic cluster.
+  workloads use a classic cluster, or one of the UDF-free paths above
+  (`transformToTable`, `transformWithEndpoint`).
 - **CPU vs GPU**: serverless compute is CPU. For big contexts, use a classic
   GPU cluster and pass `device="cuda"`; set `spark.task.resource.gpu.amount`
   so tasks don't contend.
